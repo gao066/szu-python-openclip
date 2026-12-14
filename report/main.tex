@@ -1,0 +1,442 @@
+% ============================================================
+%  深圳大学实验报告（SZU Experiment Report Template）
+%  项目：用 NumPy 复现 OpenCLIP ViT-B-32 的双向图文检索
+%  编译：XeLaTeX
+% ============================================================
+
+\documentclass[a4paper,12pt]{article}
+
+% ----------------------------
+% 中文与字体支持
+% ----------------------------
+\usepackage{fontspec}    % 字体支持
+\usepackage{xeCJK}       % 中文字体支持
+\IfFontExistsTF{Noto Serif CJK SC}
+  {\setCJKmainfont{Noto Serif CJK SC}}
+  {\setCJKmainfont{SimSun}[BoldFont=SimHei]}
+
+% ----------------------------
+% 页面设置与常用宏包
+% ----------------------------
+\usepackage{geometry}
+\geometry{left=1in, right=1in, top=1in, bottom=1in}
+
+\usepackage{longtable}
+\usepackage{graphicx}
+\usepackage{fancyhdr}
+\usepackage{tikz}
+\usetikzlibrary{calc}
+\usepackage{verbatim}
+\usepackage{float}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+
+% ----------------------------
+% 页眉页脚设置
+% ----------------------------
+\fancyhf{}
+\fancyhead[C]{}
+\fancyhead[R]{}
+
+% ============================================================
+%                      文档开始
+% ============================================================
+
+\renewcommand{\figurename}{图}
+\renewcommand{\tablename}{表}
+
+\linespread{1.20}
+\begin{document}
+
+% ============================================================
+% 封面页
+% ============================================================
+\begin{titlepage}
+    \centering
+    \vspace*{2cm}
+    \Huge{\textbf{深 \ 圳 \ 大 \ 学 \ 实 \ 验 \ 报 \ 告}}\\[1.5cm]
+
+    {\Large\textbf{课程名称}\quad\underline{\makebox[8cm][c]{Python程序设计}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{项目名称}}
+\underline{\makebox[9.4cm][c]{NumPy 复现 OpenCLIP 图文检索}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{学 \quad \quad 院}}
+\underline{\makebox[8cm][c]{人工智能学院}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{专 \quad \quad 业}}
+\underline{\makebox[8cm][c]{人工智能}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{指导教师}}
+\underline{\makebox[8cm][c]{舒婷}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{报 \quad 告 \quad 人}}
+\underline{\makebox[3cm][c]{高晨翔}}
+\hspace{0.5cm}
+\textbf{学号}
+\underline{\makebox[3.3cm][c]{2025681114}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{实验时间}}
+\underline{\makebox[8cm][c]{2026 年 12 月 14 日}}}\\[0.5cm]
+{\Large
+\noindent\makebox[3.2cm][l]{\textbf{提交时间}}
+\underline{\makebox[8cm][c]{2026 年 12 月 30 日}}}\\[1.5cm]
+
+    \vfill
+    \Large{\textbf{教务处制}}
+\end{titlepage}
+
+\newpage
+
+% ============================================================
+% 正文部分
+% ============================================================
+
+\section{Objectives}
+
+在只使用 NumPy、Pillow 与 Python 标准库的条件下，复现一个已经微调过的 OpenCLIP
+ViT-B-32 模型的推理过程，并在此基础上实现“以文搜图”和“以图搜文”的双向检索。
+具体有三条要求：
+
+\begin{enumerate}
+  \item \textbf{算得对。}图像与文本两个编码器的输出必须与教师提供的 FP32 参考在
+        $rtol=5\times10^{-4}$、$atol=5\times10^{-5}$ 内一致，说明整条链路的
+        张量形状、轴顺序、权重转置关系和归一化方式都没有弄错。
+  \item \textbf{检索对。}在 10 组人工挑选的图文对上，双向检索都要把正确结果排到第一位。
+  \item \textbf{讲得清。}每一处实现都能回答“这行在做什么、不写会怎样、改掉会有什么后果”，
+        这是口头报告被随机追问时的落点。
+\end{enumerate}
+
+实验的用意并不只是让代码跑出结果。PyTorch 里 \texttt{nn.MultiheadAttention} 一行就能完成的事，
+在 NumPy 里必须自己交代形状怎么从 $[B,L,D]$ 变成 $[B,H,L,d_h]$、softmax 为什么要先减最大值、
+为什么要区分 \texttt{causal}。框架省略掉的细节，恰恰是模型能算对的原因。
+
+\section{Overview}
+
+整体是一条“两塔编码、共享空间、余弦匹配”的数据流（图~\ref{fig:vit-arch}）。
+左侧图像塔把一张 $224\times224$ 的图片切成 $7\times7=49$ 个 $32\times32$ 的 patch，
+每个 patch 展平成 3072 维向量并投影到 768 维，前面拼上一个 CLS token，
+加上位置编码后得到 50 个 token，送入 12 层、宽 768、12 头的 Transformer，
+最后取 CLS 位置的输出，经 LayerNorm 与 $768\times512$ 投影、再做 L2 归一化，得到 512 维图像向量。
+
+右侧文本塔先把句子用原始 BPE 切成最多 77 个 token，查表得到 512 维词向量并加位置编码，
+经过 12 层、宽 512、8 头、\textbf{因果}的 Transformer，对整个序列做一次 LayerNorm，
+再取第一个 EOT 位置的输出，经 \texttt{text\_projection} 投影与 L2 归一化，得到 512 维文本向量。
+由于两塔输出都落在同一个单位球面上，余弦相似度可以直接用两个矩阵相乘得到。
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[height=0.56\textheight]{figs/architecture.png}
+    \caption{项目整体数据流。图像塔把 $224\times224$ 的图片切成 49 个 patch 并与 CLS 拼接，
+             文本塔把句子编码为最多 77 个 token；两塔各经 12 层 Transformer，再作特征归一化与池化、
+             投影，最后归一化到 512 维单位球面，余弦相似度矩阵的行与列分别对应
+             “图像$\to$文本”和“文本$\to$图像”两个检索方向。图中的 TODO 编号是本项目需要实现的九处计算。}
+    \label{fig:vit-arch}
+\end{figure}
+
+工程骨架里，图像预处理（缩放裁剪与像素归一化）、BPE 分词与补齐、
+权重加载、LayerNorm、GELU、排序与测试脚本都已给出，需要补的是九处与模型数值直接相关的计算：
+patch 切分、头拆分、缩放点积注意力、残差块、图像 embedding、图像塔前向、
+文本塔前向（含 EOT 池化）、相似度矩阵与对称对比损失。
+
+\section{Implementations}
+
+实现遵循“先打通形状、再补数值、最后对齐参考”的顺序，因为后面几处都依赖前面的张量布局。
+下面按数据流顺序说明关键部分。
+
+\subsection{patch 切分：轴顺序决定数字对不对}
+
+把图片切成 patch 是典型的“看起来简单、错了却不报错”的地方。$224=7\times32$，
+所以先把宽高两个轴各自拆成“格子索引 + 格内像素”，再把格子索引移到前面：
+
+\begin{verbatim}
+batch, channels, height, width = images.shape
+patch = 32
+rows, cols = height // patch, width // patch
+grid = images.reshape(batch, channels, rows, patch, cols, patch)
+blocks = grid.transpose(0, 2, 4, 1, 3, 5)          # [B,7,7,3,32,32]
+return blocks.reshape(batch, rows * cols, channels * patch * patch)
+\end{verbatim}
+
+前三行把“格子索引”和“格内像素”两个轴分开，得到 $(B,3,7,32,7,32)$；
+\texttt{transpose} 把格子索引移到前面变成 $(B,7,7,3,32,32)$，最后按行优先展平成 49 个 3072 维向量。
+顺序必须是“通道优先”而不是“通道最后”，原因是 \texttt{visual.conv1.weight} 的形状为
+$[768,3,32,32]$，在 \texttt{\_\_init\_\_} 中被 \texttt{reshape(768, 3072)} 展平，展平顺序正是
+（通道、高、宽）。我实测把 \texttt{transpose} 改成通道最后：输出形状仍是 $[B,49,3072]$、
+程序不报任何错，但同一张图得到的向量与参考向量的余弦只有 $0.59$（正确实现为 $1.00$）。
+形状正确、数值全错，只能靠与参考向量比对数才能发现。
+
+\subsection{多头拆分与缩放点积注意力}
+
+拆分只是两步 \texttt{reshape} + \texttt{transpose}：
+$[B,L,D]\to[B,L,H,d_h]\to[B,H,L,d_h]$，把“头”这个轴挪到 token 之前，
+后面的矩阵乘才会对每个头独立进行。注意力本身用一个 $[B,L,D]$ 的输入完成全部计算：
+
+下面是这段实现的节选（已给出的 Q/K/V 切片、拆头与因果掩码行没有重复列出）：
+
+\begin{verbatim}
+qkv = x @ self.qkv_weight.T + self.qkv_bias          # [B,L,3D]
+k_transposed = k.transpose(0, 1, 3, 2)               # [B,H,64,L]
+scores = q @ k_transposed / np.sqrt(head_dim)        # [B,H,L,L]
+row_max = scores.max(axis=-1, keepdims=True)
+shifted = scores - row_max
+weights = np.exp(shifted)
+weights = weights / weights.sum(axis=-1, keepdims=True)
+attended = weights @ v
+attended = attended.transpose(0, 2, 1, 3)
+attended = attended.reshape(batch, length, width)
+return attended @ self.out_weight.T + self.out_bias
+\end{verbatim}
+
+两个要点。第一，权重是 PyTorch 的 $[out,in]$ 布局，必须转置后再乘。
+第二，指数之前要减去每行最大值。这个模型里 $d_h=64$，我实测整个前向过程中注意力 logit 的
+绝对值最大只有 $11.38$，取指数后约 $8.8\times10^{4}$，离 float32 的 $3.4\times10^{38}$
+上溢点还很远，所以不减最大值也能算出同样的结果——softmax 对整体平移不变，
+减与不减只影响中间数值。但只要 logit 超过约 88，$\exp$ 就会溢出成 \texttt{inf}，
+而 \texttt{inf/inf} 直接变成 \texttt{nan}。一行没有额外成本的保护，没有理由省掉。
+因果掩码用 $-10^{9}$ 填充上三角，是在 softmax 之前做的，因此被屏蔽位置的权重精确为 $0$。
+
+注意 \texttt{qkv} 是按 $[Q;K;V]$ 拼接的，所以切片顺序是
+$[0{:}D]$、$[D{:}2D]$、$[2D{:}3D]$，不能按“每个头一组 QKV”去切——那是另一种打包方式。
+
+\subsection{预归一化残差块}
+
+每个 Transformer 层是“先归一化、再做子层、最后加回输入”的 pre-LN 结构：
+\[
+x \leftarrow x + \mathrm{Attn}(\mathrm{LN}_1(x)), \qquad
+x \leftarrow x + \mathrm{MLP}(\mathrm{LN}_2(x)) .
+\]
+残差加的是\textbf{归一化之前}的 $x$，这是 pre-LN 与 post-LN 最直接的区别。
+MLP 是 $D\to4D\to D$ 两层线性夹一个 GELU，两层同样要转置权重。
+
+\subsection{两塔的池化与投影}
+
+图像塔把 49 个 patch 投影到 768 维后与 CLS 拼接，加上位置编码，跑完 12 层后只取第 0 个位置：
+\begin{verbatim}
+x = self.pre_norm(x)
+for block in self.blocks:
+    x = block(x)
+x = x[:, 0]
+output = self.post_norm(x) @ self.projection        # [B,768] -> [B,512]
+\end{verbatim}
+文本塔的层调用要带 \texttt{causal=True}，池化取的是序列中\textbf{第一个} EOT 位置的输出。
+\texttt{preprocess\_text.py} 已经保证每条序列最多 77 个 token 且必以 EOT 结尾，
+所以这个位置一定存在。用基础循环逐行查找：
+\begin{verbatim}
+eot = []
+for row in tokens:
+    position = len(row) - 1
+    for index, token in enumerate(row):
+        if int(token) == 49407:
+            position = index
+            break
+    eot.append(position)
+pooled = np.stack([x[index, position]
+                   for index, position in enumerate(eot)])
+\end{verbatim}
+被测的 10 条文本里 EOT 只出现一次，所以“取第一个”与“取最后一个”在这批样例上结果相同；
+写成取第一个是为了在用户文本恰好包含 EOT 字面量、序列出现多个 EOT 时行为仍然确定。
+这里有一处容易踩的坑：\texttt{visual.proj} 形状是 $[768,512]$、\texttt{text\_projection} 是 $[512,512]$，
+二者已经是 $[in,out]$，\textbf{不能}再转置；而前面所有 \texttt{Linear} 权重都是 $[out,in]$，\textbf{必须}转置。
+麻烦在于 \texttt{text\_projection} 是方阵，转置后形状不变，写错了照样能跑、只是数值全错；
+\texttt{visual.proj} 转置后 768 与 512 对不上，至少会立刻报形状错误。
+
+\subsection{相似度与对称损失}
+
+两塔输出都是单位向量，所以余弦相似度矩阵就是一次矩阵乘 $S=I T^{\top}\in\mathbb{R}^{N\times M}$，
+$S_{ij}$ 即第 $i$ 张图与第 $j$ 段文本的余弦。训练目标对两个方向各算一次交叉熵：
+\[
+\mathcal{L} = \frac{1}{2}\left[
+\frac{1}{B}\sum_{i}-\log\frac{e^{s\cdot S_{ii}}}{\sum_j e^{s\cdot S_{ij}}}
++
+\frac{1}{B}\sum_{i}-\log\frac{e^{s\cdot S_{ii}}}{\sum_j e^{s\cdot S_{ji}}}
+\right],
+\]
+其中 $s=\exp(\texttt{logit\_scale})=100$。实现时对每一行先减行最大值，
+再用 \texttt{math.log(sum)} 减去对角元素，避免直接对 $\exp$ 求和导致上溢；
+两个方向分别求平均后再取均值。
+
+\section{Results}
+
+\subsection{数值一致性}
+
+\texttt{python test.py --check} 先用自己的编码器重算演示库的特征，再与教师的 FP32 参考逐元素比对，
+全部通过：
+
+{\small
+\begin{verbatim}
+PASS: image/text embeddings agree with teacher FP32 reference
+PASS: symmetric CLIP loss = 1.2922595728106223e-05
+T2I-01 PASS   For Naomi Watts, Art Is Like a Tattoo. She Explains How.
+T2I-02 PASS   Celebrating America, Scoop by Frosty Scoop
+T2I-03 PASS   Was Mary Todd Lincoln Driven 'Mad' by a Vitamin Deficiency?
+T2I-04 PASS   Millennial Moms-to-Be Don't Hide the Bump
+T2I-05 PASS   Using the Airbnb Model to Protect the Environment
+I2T-01 PASS   The Athletic Lays Off 8 Percent of Staff
+I2T-02 PASS   Weekend Auto Calendar: Pebble, Pebble Everywhere
+I2T-03 PASS   In Chengdu, Finding Peace in Parks and Heat in Cuisine
+I2T-04 PASS   Met Museum Plans Michelangelo Exhibition
+I2T-05 PASS   Preserving the Past for Museum Visitors of the Future
+Passed 10/10 curated examples; 10 candidates; this is not dataset accuracy.
+\end{verbatim}
+}
+
+损失只有 $1.29\times10^{-5}$，几乎为零：这个 checkpoint 是在同类图文对上微调过的，
+10 个候选里正样本的相似度与其他候选拉开了很大距离，因此对比损失被压到接近下界。
+这也说明这个数字不能当作“模型很准”的普适证据——它只反映在这 10 条数据上的拟合程度。
+
+\subsection{检索表现}
+
+用自己组织的、与 caption 措辞不同的自由文本查询，取前 3 名候选。需要说明的是：
+文本侧编码的是 caption 与 headline 拼接后的整段，表中第三列列出的是该候选的 headline
+（图像查询那一行则是 caption）：
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{6.2cm}c>{\raggedright\arraybackslash}p{7.2cm}@{}}
+\toprule
+查询 & 余弦 & 返回的第一名 \\
+\midrule
+文本：a giant panda eating bamboo & 0.7562 & In Chengdu, Finding Peace in Parks and Heat in Cuisine \\
+文本：a classic car from the late 1940s & 0.7398 & Weekend Auto Calendar: Pebble, Pebble Everywhere \\
+文本：a woman sitting in a room with abstract art & 0.7272 & For Naomi Watts, Art Is Like a Tattoo. \\
+文本：ice cream shop with tropical fruit flavors & 0.7359 & Celebrating America, Scoop by Frosty Scoop \\
+\midrule
+图像：大熊猫照片 & 0.8119 & A panda relaxing at the Chengdu Research Base \\
+\bottomrule
+\end{tabular}
+\caption{双向检索结果。四次文本查询与 1 次图像查询各自返回的第一名。}
+\label{tab:retrieval}
+\end{table}
+
+第一名的相似度集中在 0.72–0.81，第二名之后掉到 0.55–0.66，说明微调后的空间里
+正样本与干扰项是可分的。图~\ref{fig:retrieval} 是这四次文本查询各自返回的第一张图。
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\linewidth]{figs/retrieval_demo.png}
+    \caption{文本查询返回的 top-1 图像。四个候选标题里只有第三例出现了查询中的 art 一词，
+             其余三例没有任何实词重合，模型仍然找对了主题。}
+    \label{fig:retrieval}
+\end{figure}
+
+\subsection{运行开销}
+
+在同一台机器（Windows，NumPy 2.5.5，BLAS 4 线程）上实测：
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+环节 & 限 4 线程 & 默认线程数 \\
+\midrule
+模型与权重加载（613 MB，305 个数组） & 1.17 s & 1.00 s \\
+单张图片编码 & 1.12 s & 11.38 s \\
+单条文本编码 & 0.79 s & 6.86 s \\
+10 张图片编码 & 11.21 s & 115.85 s \\
+\bottomrule
+\end{tabular}
+\caption{推理耗时。默认线程数下小矩阵乘法被线程调度开销主导，反而慢了约十倍。}
+\label{tab:timing}
+\end{table}
+
+\section{Discussion}
+
+\textbf{精度不是“差不多”就行。}NumPy 与 PyTorch 的归约顺序不同，逐位相等是不可能的；
+但本实验的验收线是 $5\times10^{-4}$，这要求不仅公式对，连中间步骤的顺序也不能随意调换。
+调试中最容易出错的三处是：patch 展平的轴序、两个 \texttt{proj} 的转置，以及文本塔必须传 \texttt{causal=True}。
+它们报错的方式并不相同：patch 轴序与 \texttt{causal} 都是静默出错；
+\texttt{text\_projection} 是 $512\times512$ 方阵，转置后形状不变，同样静默；
+只有 \texttt{visual.proj} 转置后 $768$ 与 $512$ 对不上，会立刻报形状错误。
+我实测了前两处：轴序改成通道最后，同一张图的向量与教师参考向量的余弦只有 $0.59$；
+把 \texttt{causal} 关掉，同一条文本的余弦平均只有 $0.61$（最低 $0.56$），
+因为 EOT 之后还跟着 25 到 53 个 padding token，不屏蔽就会把它们算进池化。
+在这两种情况下形状全部正确，只能靠与参考向量比对数才能发现。
+
+\textbf{为什么坚持减最大值。}实测整个前向过程中注意力 logit 的绝对值最大只有 $11.38$，
+取指数后约 $8.8\times10^{4}$，离 float32 的上溢点 $3.4\times10^{38}$ 很远，
+所以这个模型不减最大值也能得到同样的结果——softmax 对整体平移不变，只影响中间数值。
+但阈值只有约 88：logit 一旦超过它，$\exp$ 立刻变 \texttt{inf}，而 \texttt{inf/inf} 直接变 \texttt{nan}。
+注意力与对比损失里各有一处“先减最大值”，成本几乎为零，收益是数值上不会突然崩掉。
+
+\textbf{纯 NumPy 的代价。}单张图片 1.12 秒，而在有 GPU 的框架实现里同一模型是毫秒量级，
+差距两个数量级以上。瓶颈有两个：一是 12 层 Transformer 全部用通用矩阵乘，
+按每层 $50\times768$ 的序列宽度估算，$4D$ 的 MLP 约占浮点运算量的三分之二（实测 $66.0\%$）；
+二是 GELU 为了精确复现 \texttt{erf}，用了 Python 循环，一张图约 184 万次 \texttt{math.erf} 调用。
+换成 $\tanh$ 近似或向量化能明显提速，但那就不是同一个模型了，因此这里选择保精度、牺牲速度。
+
+\textbf{一个花了时间才想明白的问题。}最初直接跑测试脚本，10 张图要两分钟，
+单图 11 秒，比预期慢一个数量级。起初怀疑矩阵乘写错，重算后发现运算量估算是对的，
+问题在于 NumPy 底层的 BLAS 默认把线程数开到与核数相同，而每层都是
+$[50,768]\times[768,3072]$ 这种小矩阵，线程同步开销远大于计算本身，形成线程过度订阅。
+限制到 4 线程后单图 1.12 秒，快了近十倍；性能异常要先分清算法问题与运行时配置问题。
+
+\textbf{局限与可改进处。}演示库只有 10 个候选，10/10 全对只能说明代码正确，不代表数据集上的检索精度；
+仓库提供了 \texttt{--full-gallery} 与重建脚本，可扩展到两万条候选中评测。当前实现是逐样本前向，
+把 10 张图拼成一个 batch 还能再快一些，图像特征也可以缓存。
+
+\newpage
+
+% ============================================================
+% 批阅与成绩评定页
+% ============================================================
+\thispagestyle{empty}
+
+\begin{tikzpicture}[remember picture, overlay]
+  \draw[thick]
+    ($(current page.north west)+(2cm,-3cm)$)
+    rectangle
+    ($(current page.south east)+(-2cm,3.5cm)$);
+\end{tikzpicture}
+
+\vspace{1cm}
+
+\noindent \textbf{指导教师批阅意见：}
+\vspace{6cm}
+\hfill
+
+\vspace{1cm}
+
+\noindent \textbf{成绩评定：}
+\vspace{2cm}
+\hfill
+
+\vspace{1cm}
+
+\noindent
+\hfill
+\textbf{指导教师签字：}\quad\quad\quad\quad\quad\\[0.5cm]
+
+\hfill
+\textbf{年}\quad\quad
+\textbf{月}\quad\quad
+\textbf{日}\quad
+
+\vspace{1cm}
+
+\noindent \textbf{备注：}
+
+\begin{tikzpicture}[remember picture, overlay]
+  \node[
+    anchor=north west,
+    inner sep=0pt,
+    text width=\dimexpr\paperwidth-4cm\relax
+  ] at ($(current page.south west)+(2cm,3.1cm)$) {
+    \begin{minipage}{\dimexpr\paperwidth-4cm\relax}
+      \small
+      \noindent
+      \textbf{注：}\;1、报告内的项目或内容设置，可根据实际情况加以调整和补充。\\[0.2cm]
+      \phantom{\textbf{注：}\;}2、教师批改学生实验报告时间应在学生提交实验报告时间后 10 日内。
+    \end{minipage}
+  };
+\end{tikzpicture}
+
+% ============================================================
+%                      文档结束
+% ============================================================
+
+\end{document}

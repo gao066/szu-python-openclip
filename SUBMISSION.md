@@ -34,6 +34,11 @@ Passed 10/10 curated examples; 10 candidates; this is not dataset accuracy.
 
 图像与文本特征均与教师 FP32 参考在 `rtol=5e-4, atol=5e-5` 内一致。
 
+## 实验报告
+
+- [`report/main.pdf`](report/main.pdf)：9 页（封面 + 7 页正文 + 批阅页），中文正文，使用学院 LaTeX 模板
+- `report/main.tex`、`report/figs/`：报告源码与插图，XeLaTeX 编译
+
 ## 权重文件未入库
 
 `openclip.npz` 为 613 MB，超过 GitHub 单文件 100 MB 的限制，因此没有提交到仓库。
