@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+__MACOSX/
+.DS_Store
+results/
+output/
+
+# 613 MB 权重文件超过 GitHub 单文件 100 MB 限制，不入库。
+# 若改用 Git LFS：删除下面一行，然后执行
+#   git lfs track "openclip.npz"
+#   git add .gitattributes openclip.npz
+openclip.npz
